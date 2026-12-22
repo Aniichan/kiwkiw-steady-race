@@ -1,0 +1,28 @@
+# Secret — jangan pernah masuk repo deliverable. Key agent hanya di vault.
+.env
+*.env
+*.key
+*.pem
+*secret*
+credentials*
+
+# State bot live (nextOrderN, pending journal, fills lokal) + kontrol operator.
+# Termasuk checkpoint manual state.checkpoint-*.json (QC-17) dan backup corrupt.
+state.json
+state.json.*
+state.checkpoint-*.json
+state.*.json
+*.tmp-*
+KILL
+bot.lock
+bot.log
+*.log
+
+# Journal bind lokal (payload order bind; PREDICTED.json sendiri WAJIB commit).
+PREDICTED.json.journal.json
+*.journal.json
+
+# Artefak lokal.
+__pycache__/
+output/
+node_modules/

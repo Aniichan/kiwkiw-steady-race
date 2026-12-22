@@ -1,0 +1,20 @@
+{
+  "description": "Bot paper-trading low-turnover vol-target untuk predicted-crypto-race-01 (dry-run default, helper vault, nol dependency)",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "makefun-predicted",
+  "private": true,
+  "scripts": {
+    "bind:dry": "node scripts/bind.mjs",
+    "once": "node src/bot.mjs --once",
+    "simulate": "node src/bot.mjs --simulate",
+    "start": "node src/bot.mjs",
+    "test": "node --test test/bot.test.mjs",
+    "test:qc": "node --test test/qc.test.mjs",
+    "test:qc2": "node --test test/qc2.test.mjs",
+    "test:qc3": "node --test test/qc3.test.mjs"
+  },
+  "type": "module",
+  "version": "0.4.1"
+}
