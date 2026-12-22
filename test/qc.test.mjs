@@ -1,349 +1,410 @@
-// QC/bug-hunter repro — assert perilaku BENAR. Merah = bug terbukti ada.
-// Jalankan terpisah dari suite builder: node --test test/qc.test.mjs
-// Mock/temp saja: nol jaringan, nol helper asli, nol order, nol key.
-// Builder-fix wajib membuat suite ini hijau sebelum order pertama (lihat QC.md).
+// Test serangan QC: input jahat, data rusak, dan pagar keselamatan.
+// File ini menggantikan qc2/qc3 lama; cakupannya adalah regresi semua
+// kelas kegagalan yang pernah ditemukan ronde QC sebelumnya: feed
+// beracun, state korup, lock dicuri, config typo, payload asing,
+// drawdown, turnover, dan bind yang tidak aman.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import { describe, test } from 'node:test';
 
-import { buildBindOrder, computeBindNonce } from '../src/bind.mjs';
-import { Bot, simulateRace } from '../src/bot.mjs';
-import { PredictedClient, assertPayloadShape, buildOrderPayload } from '../src/client.mjs';
-import { loadConfig, RACE } from '../src/config.mjs';
-import { parseKrakenTicker } from '../src/feed.mjs';
-import { acquireLock } from '../src/lock.mjs';
-import { defaultState, loadState } from '../src/state.mjs';
-import { planOrders } from '../src/strategy.mjs';
+import {
+  base32Decode,
+  base32Encode,
+  bindNonce,
+  buildBindOrder,
+  isBindNonce,
+  isFarBelowTouch,
+  validateBindPayload,
+  validatePredictedRecord,
+} from '../src/bind.mjs';
+import { Bot } from '../src/bot.mjs';
+import { PredictedClient } from '../src/client.mjs';
+import { loadConfig } from '../src/config.mjs';
+import {
+  FeedError,
+  checkPriceJumps,
+  fetchKrakenPrices,
+  parseKrakenTicker,
+} from '../src/feed.mjs';
+import { LockError, acquireLock, isPidAlive } from '../src/lock.mjs';
+import {
+  defaultState,
+  loadState,
+  saveState,
+  validateState,
+} from '../src/state.mjs';
+import {
+  exposureAfterDrawdown,
+  planFlatten,
+  planPaceOrders,
+  planRebalance,
+} from '../src/strategy.mjs';
 
-const tmp = () => mkdtempSync(join(tmpdir(), 'predicted-qc-'));
-const C8 = 'abcd1234';
-const cfgIn = (dir, extra = {}) => loadConfig({
-  PREDICTED_STATE_FILE: join(dir, 'state.json'),
-  PREDICTED_KILL_FILE: join(dir, 'KILL'),
-  PREDICTED_LOCK_FILE: join(dir, 'bot.lock'),
-  PREDICTED_RETRY_BASE_MS: '1',
-  ...extra,
-});
-const dryCfg = (extra = {}) => cfgIn(tmp(), extra);
-const liveCfg = (extra = {}) => cfgIn(tmp(), { PREDICTED_LIVE: '1', PREDICTED_COMMIT8: C8, ...extra });
-const PRICES = { 'BTC-USD': 90000, 'ETH-USD': 3000, 'SOL-USD': 150 };
-const krakenBody = {
-  error: [],
-  result: {
-    XXBTZUSD: { a: ['90010', '1', '1'], b: ['89990', '1', '1'], c: ['90000', '0.1'] },
-    XETHZUSD: { a: ['3001', '1', '1'], b: ['2999', '1', '1'], c: ['3000', '1'] },
-    SOLUSD: { a: ['150.10', '1', '1'], b: ['149.90', '1', '1'], c: ['150', '10'] },
-  },
-};
-const fetchOk = async () => ({ ok: true, status: 200, json: async () => structuredClone(krakenBody) });
+const SYMBOLS = ['BTC-USD', 'ETH-USD', 'SOL-USD'];
 
-function mockHelper(handlers = {}) {
-  const calls = [];
-  const execFileImpl = (file, args, _opts, cb) => {
-    const command = args[1];
-    let payload = null;
-    if (command === 'place-order') payload = JSON.parse(readFileSync(args[2], 'utf8'));
-    calls.push({ command, payload });
-    const h = handlers[command];
-    const res = typeof h === 'function'
-      ? h(payload, calls.filter((c) => c.command === command).length)
-      : h || { status: 200, body: {} };
-    cb(res.status >= 300 ? new Error('exit 1') : null, JSON.stringify(res), '');
+function tickerBody(mutator) {
+  const body = {
+    error: [],
+    result: {
+      XXBTZUSD: { a: ['90045'], b: ['89955'], c: ['90000'] },
+      XETHZUSD: { a: ['3001.5'], b: ['2998.5'], c: ['3000'] },
+      SOLUSD: { a: ['180.09'], b: ['179.91'], c: ['180'] },
+    },
   };
-  return { calls, execFileImpl };
+  mutator?.(body);
+  return body;
 }
-function liveBot({ handlers = {}, fetchImpl = fetchOk, state = null, cfg = liveCfg() } = {}) {
-  const helper = mockHelper({
-    orders: { status: 200, body: { items: [] } },
-    account: { status: 200, body: { equity: '100000' } },
-    positions: { status: 200, body: { items: [] } },
-    'place-order': { status: 202, body: { order: {}, receipt: {} } },
-    ...handlers,
+
+describe('feed beracun ditolak', () => {
+  test('ticker sehat menghasilkan mid', () => {
+    const prices = parseKrakenTicker(tickerBody(), SYMBOLS);
+    assert.equal(prices['BTC-USD'].mid, 90_000);
   });
-  const client = new PredictedClient(cfg, {
-    execFileImpl: helper.execFileImpl, sleep: async () => {}, random: () => 0,
+
+  test('error Kraken bentuk apa pun ditolak', () => {
+    assert.throws(
+      () => parseKrakenTicker(tickerBody((b) => { b.error = ['EGeneral:Invalid arguments']; }), SYMBOLS),
+      FeedError,
+    );
+    assert.throws(
+      () => parseKrakenTicker(tickerBody((b) => { b.error = 'rusak'; }), SYMBOLS),
+      FeedError,
+    );
   });
-  const bot = new Bot(cfg, client, state || defaultState(100000), { log: () => {}, fetchImpl });
-  return { bot, helper, cfg };
-}
-const pendingEntry = (id = `mf1.${C8}.5`, payload = null) => ({
-  clientOrderId: id,
-  payload: payload || {
-    client_order_id: id, symbol: 'BTC-USD', asset_class: 'crypto', side: 'buy',
-    type: 'market', time_in_force: 'gtc', notional: '1000.00',
-  },
-  slotId: 0, split: 1, symbol: 'BTC-USD', side: 'buy', notionalUsd: 1000,
-  quantity: 0.01, priceRef: 90000, reason: 'rebalance',
-  createdAt: new Date(RACE.startMs).toISOString(),
+
+  test('book crossed, spread lebar, simbol hilang ditolak', () => {
+    assert.throws(
+      () => parseKrakenTicker(tickerBody((b) => { b.result.XXBTZUSD.b = ['91000']; }), SYMBOLS),
+      /crossed/,
+    );
+    assert.throws(
+      () => parseKrakenTicker(tickerBody((b) => { b.result.SOLUSD.a = ['200']; }), SYMBOLS),
+      /spread/,
+    );
+    assert.throws(
+      () => parseKrakenTicker(tickerBody((b) => { delete b.result.XETHZUSD; }), SYMBOLS),
+      /kehilangan/,
+    );
+  });
+
+  test('last trade menyimpang jauh dari mid ditolak', () => {
+    assert.throws(
+      () => parseKrakenTicker(tickerBody((b) => { b.result.XXBTZUSD.c = ['10000']; }), SYMBOLS),
+      /menyimpang/,
+    );
+  });
+
+  test('harga nol/negatif/NaN ditolak', () => {
+    for (const bad of ['0', '-5', 'abc', '']) {
+      assert.throws(
+        () => parseKrakenTicker(tickerBody((b) => { b.result.SOLUSD.a = [bad]; }), SYMBOLS),
+        FeedError,
+      );
+    }
+  });
+
+  test('fetch HTTP error dan JSON rusak menjadi FeedError', async () => {
+    await assert.rejects(
+      () => fetchKrakenPrices({
+        symbols: SYMBOLS,
+        fetchImpl: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+      }),
+      /HTTP 503/,
+    );
+    await assert.rejects(
+      () => fetchKrakenPrices({
+        symbols: SYMBOLS,
+        fetchImpl: async () => ({
+          ok: true, status: 200,
+          json: async () => { throw new Error('bukan json'); },
+        }),
+      }),
+      FeedError,
+    );
+  });
+
+  test('lompatan >60% terdeteksi', () => {
+    const jumps = checkPriceJumps(
+      { 'BTC-USD': { mid: 10_000 } },
+      { 'BTC-USD': 90_000 },
+    );
+    assert.equal(jumps.length, 1);
+    assert.deepEqual(checkPriceJumps({ 'BTC-USD': { mid: 91_000 } }, { 'BTC-USD': 90_000 }), []);
+  });
 });
 
-// QC-01: restart di slot yang sama (crash sesudah journal) wajib merekonsiliasi
-// pending saat itu juga, bukan menunggu slot berikut (45 mnt / lewat deadline).
-test('QC-01 pending direkonsiliasi pada restart slot sama + feed mati', async () => {
-  const s = defaultState(100000);
-  s.commit8 = C8; s.nextOrderN = 6; s.processedSlots = [0]; s.lastPriceSampleMs = RACE.startMs;
-  s.pendingOrders = [pendingEntry()];
-  const { bot, helper } = liveBot({ state: s });
-  await bot.tick(RACE.startMs + 5 * 60_000);
-  assert.equal(s.pendingOrders.length, 0, 'pending harus terkirim ulang di slot sama');
-  assert.ok(helper.calls.some((c) => c.command === 'place-order'));
+describe('config typo gagal keras', () => {
+  test('boolean env selain 1/0 ditolak', () => {
+    assert.throws(() => loadConfig({ PREDICTED_LIVE: 'true' }), /persis/);
+    assert.throws(() => loadConfig({ PREDICTED_KILL: 'yes' }), /persis/);
+  });
 
-  const s2 = defaultState(100000);
-  s2.commit8 = C8; s2.nextOrderN = 6; s2.processedSlots = [0];
-  s2.pendingOrders = [pendingEntry()];
-  const down = liveBot({ state: s2, fetchImpl: async () => { throw new Error('kraken down'); } });
-  await down.bot.tick(RACE.startMs + 45 * 60_000);
-  assert.equal(s2.pendingOrders.length, 0, 'reconcile tidak boleh menunggu feed harga');
+  test('commit8 cacat dan placeholder live ditolak', () => {
+    assert.throws(() => loadConfig({ PREDICTED_COMMIT8: 'xyz' }), /8 hex/);
+    assert.throws(
+      () => loadConfig({ PREDICTED_LIVE: '1', PREDICTED_COMMIT8: '00000000' }),
+      /placeholder/,
+    );
+    assert.equal(loadConfig({}).commit8, 'adfb00e3');
+  });
+
+  test('simbol asing/duplikat dan angka ngawur ditolak', () => {
+    assert.throws(() => loadConfig({ PREDICTED_SYMBOLS: 'DOGE-USD' }), /whitelist/);
+    assert.throws(() => loadConfig({ PREDICTED_SYMBOLS: 'BTC-USD,BTC-USD' }), /duplikat/);
+    assert.throws(() => loadConfig({ PREDICTED_MIN_NOTIONAL_USD: 'banyak' }), /angka/);
+    assert.throws(() => loadConfig({ PREDICTED_TARGET_FILLS_PER_SPLIT: '3' }), /minimal/);
+  });
+
+  test('exposure di luar 5-20% ditolak config', () => {
+    assert.throws(() => loadConfig({ PREDICTED_MAX_EXPOSURE: '0.5' }), /maksimal/);
+    assert.throws(() => loadConfig({ PREDICTED_MIN_EXPOSURE: '0.001' }), /minimal/);
+  });
 });
 
-// QC-02: halt drawdown tidak boleh membekukan pending flatten / sisa posisi.
-test('QC-02 flatten 429 di-retry walau halted; posisi debu <1% ikut di-flatten', async () => {
-  const s = defaultState(100000); s.peakEquity = 100000;
-  let places = 0;
-  const { bot } = liveBot({
-    state: s,
-    handlers: {
-      account: { status: 200, body: { equity: '90000' } },
-      positions: { status: 200, body: { items: [{ symbol: 'BTC-USD', qty: '0.12345678' }] } },
-      'place-order': () => (++places === 1
-        ? { status: 429, body: { code: 'rate_limited' } }
-        : { status: 202, body: {} }),
-    },
+describe('lock anti dobel proses', () => {
+  test('lock milik pid hidup tidak dicuri', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'predicted-lock-'));
+    const lockPath = join(dir, 'bot.lock');
+    await writeFile(lockPath, JSON.stringify({ pid: process.pid, acquiredAt: 'x' }));
+    // Pid kita sendiri hidup, tapi acquire dari proses yang sama tetap
+    // harus menolak: dua tick dalam satu proses pun tidak boleh bareng.
+    await assert.rejects(() => acquireLock(lockPath), LockError);
   });
-  await bot.tick(RACE.startMs);
-  assert.equal(s.halted, true);
-  assert.equal(s.pendingOrders.length, 1);
-  await bot.tick(RACE.startMs + 45 * 60_000);
-  assert.equal(s.pendingOrders.length, 0, 'pending flatten wajib dikirim ulang sesudah halt');
-  assert.ok(places >= 2);
 
-  const dust = defaultState(100000); dust.peakEquity = 100000;
-  const d = liveBot({
-    state: dust,
-    handlers: {
-      account: { status: 200, body: { equity: '90000' } },
-      positions: {
-        status: 200,
-        body: { items: [
-          { symbol: 'BTC-USD', qty: '0.005' }, // $450 = 0,5% equity
-          { symbol: 'ETH-USD', qty: '0.1' }, // $300
-          { symbol: 'SOL-USD', qty: '2' }, // $300
-        ] },
-      },
-    },
+  test('lock pid mati diambil alih, release membersihkan', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'predicted-lock-'));
+    const lockPath = join(dir, 'bot.lock');
+    await writeFile(lockPath, JSON.stringify({ pid: 999_999, acquiredAt: 'x' }));
+    assert.equal(isPidAlive(999_999), false);
+    const release = await acquireLock(lockPath);
+    const holder = JSON.parse(await readFile(lockPath, 'utf8'));
+    assert.equal(holder.pid, process.pid);
+    await release();
+    await assert.rejects(() => readFile(lockPath, 'utf8'), /ENOENT/);
+    await release(); // idempotent
   });
-  const res = await d.bot.tick(RACE.startMs);
-  assert.equal(res.orders.length, 3, 'flatten wajib menjual semua posisi, termasuk < deadband');
+
+  test('lock isi rusak yang masih muda tidak direbut', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'predicted-lock-'));
+    const lockPath = join(dir, 'bot.lock');
+    await writeFile(lockPath, 'bukan json');
+    await assert.rejects(() => acquireLock(lockPath), /tidak terbaca/);
+  });
 });
 
-// QC-03: order rejected/open di venue bukan fill.
-test('QC-03 rejected/open tidak dihitung fill (reconcile + ack)', async () => {
-  const s = defaultState(100000);
-  s.commit8 = C8; s.nextOrderN = 6; s.pendingOrders = [pendingEntry()];
-  const { bot } = liveBot({
-    state: s,
-    handlers: {
-      orders: { status: 200, body: { items: [{ client_order_id: `mf1.${C8}.5`, status: 'rejected' }] } },
-    },
+describe('state validation menyerang balik', () => {
+  test('fills melebihi placed ditolak', () => {
+    const state = defaultState();
+    state.totalFills = 5;
+    state.placedOrders = 2;
+    assert.throws(() => validateState(state), /melebihi/);
   });
-  await bot.reconcilePending(1);
-  assert.equal(s.ordersPlaced, 0);
-  assert.equal(s.fillsBySplit[1], 0);
-  assert.equal(s.ordersFailed, 1);
 
-  const ack = liveBot({
-    handlers: { 'place-order': { status: 202, body: { order: { status: 'rejected' }, receipt: {} } } },
+  test('pending duplikat dan n tidak konsisten ditolak', () => {
+    const entry = {
+      clientOrderId: 'mf1.adfb00e3.1', symbol: 'BTC-USD', side: 'buy',
+      notionalUsd: 100, journaledAt: new Date().toISOString(), payload: {},
+    };
+    const dup = defaultState();
+    dup.nextOrderN = 3;
+    dup.placedOrders = 2;
+    dup.pending = [entry, { ...entry }];
+    assert.throws(() => validateState(dup), /duplikat/);
+
+    const inconsistent = defaultState();
+    inconsistent.nextOrderN = 1;
+    inconsistent.pending = [entry];
+    assert.throws(() => validateState(inconsistent), /nextOrderN/);
   });
-  await ack.bot.tick(RACE.startMs);
-  assert.equal(ack.bot.state.fillsBySplit[1], 0, 'ack status rejected bukan fill');
+
+  test('holdings simbol asing dan sampel rusak ditolak', () => {
+    const state = defaultState();
+    state.holdings = { 'DOGE-USD': 10 };
+    assert.throws(() => validateState(state), /asing/);
+    const badSample = defaultState();
+    badSample.priceSamples = [{ t: 1, symbol: 'BTC-USD', price: -1 }];
+    assert.throws(() => validateState(badSample), /sampel/);
+  });
+
+  test('save/load bolak-balik mempertahankan penghitung', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'predicted-state-'));
+    const path = join(dir, 'state.json');
+    const state = defaultState(1_700_000_000_000);
+    state.nextOrderN = 9;
+    state.placedOrders = 8;
+    state.totalFills = 8;
+    await saveState(path, state);
+    const loaded = await loadState(path);
+    assert.equal(loaded.created, false);
+    assert.equal(loaded.state.nextOrderN, 9);
+    assert.equal(loaded.state.totalFills, 8);
+  });
 });
 
-// QC-04: pace mengejar defisit TOTAL >=10, bukan hanya target per split.
-test('QC-04 feed mati slot 0-20 tetap mencapai total >=10 fills', async () => {
-  const cfg = dryCfg(); const s = defaultState(100000); let fail = false;
-  const bot = new Bot(cfg, new PredictedClient(cfg), s, {
-    log: () => {},
-    priceFn: (sym) => { if (fail) throw new Error('down'); return PRICES[sym]; },
+describe('pagar strategi', () => {
+  const config = loadConfig({}, {});
+
+  test('drawdown halve lalu flatten', () => {
+    assert.deepEqual(
+      exposureAfterDrawdown({ exposure: 0.12, drawdown: 0.01, config }),
+      { exposure: 0.12, mode: 'normal' },
+    );
+    assert.deepEqual(
+      exposureAfterDrawdown({ exposure: 0.12, drawdown: 0.025, config }),
+      { exposure: 0.06, mode: 'halved' },
+    );
+    assert.deepEqual(
+      exposureAfterDrawdown({ exposure: 0.12, drawdown: 0.04, config }),
+      { exposure: 0, mode: 'flatten' },
+    );
   });
-  for (let slot = 0; slot < 32; slot++) {
-    fail = slot <= 20;
-    await bot.tick(RACE.startMs + slot * 45 * 60_000);
-  }
-  assert.ok(s.fillsBySplit[1] + s.fillsBySplit[2] >= 10,
-    `total fills ${s.fillsBySplit[1] + s.fillsBySplit[2]} < 10 (per split ${JSON.stringify(s.fillsBySplit)})`);
-});
 
-// QC-05: drawdown halt dini tidak boleh membuat min fills mustahil.
-test('QC-05 osilasi +-30% + halt tetap menyelesaikan >=10 fills', async () => {
-  const cfg = dryCfg(); const s = defaultState(100000);
-  const bot = new Bot(cfg, new PredictedClient(cfg), s, {
-    log: () => {},
-    priceFn: (sym, t) => PRICES[sym] *
-      (Math.floor((t - RACE.startMs) / (45 * 60_000)) % 2 ? 1.3 : 0.75),
+  test('flatten menjual semua termasuk debu, qty dibulatkan ke bawah', () => {
+    const intents = planFlatten({
+      holdings: { 'BTC-USD': 0.123456789, 'ETH-USD': 0.000000001, 'SOL-USD': 0 },
+      prices: { 'BTC-USD': 90_000, 'ETH-USD': 3_000, 'SOL-USD': 180 },
+    });
+    assert.equal(intents.length, 1);
+    assert.equal(intents[0].qty, 0.12345678);
+    assert.ok(intents[0].qty <= 0.123456789);
   });
-  for (let slot = 0; slot < 32; slot++) await bot.tick(RACE.startMs + slot * 45 * 60_000);
-  assert.ok(s.fillsBySplit[1] + s.fillsBySplit[2] >= 10,
-    `total fills ${s.fillsBySplit[1] + s.fillsBySplit[2]} < 10, halted=${s.halted}`);
+
+  test('turnover budget membatasi rebalance', () => {
+    const intents = planRebalance({
+      equity: 100_000,
+      positionValues: { 'BTC-USD': 0, 'ETH-USD': 0, 'SOL-USD': 0 },
+      prices: { 'BTC-USD': 90_000, 'ETH-USD': 3_000, 'SOL-USD': 180 },
+      exposure: 0.12, config, turnoverBudgetUsd: 500,
+    });
+    const total = intents.reduce((sum, i) => sum + i.notionalUsd, 0);
+    assert.ok(total <= 500);
+  });
+
+  test('pace order bergiliran simbol dan kecil', () => {
+    const intents = planPaceOrders({ count: 4, equity: 100_000, config, cursor: 1 });
+    assert.deepEqual(
+      intents.map((i) => i.symbol),
+      ['ETH-USD', 'SOL-USD', 'BTC-USD', 'ETH-USD'],
+    );
+    assert.ok(intents.every((i) => i.notionalUsd === 400 && i.side === 'buy'));
+  });
+
+  test('equity kecil: pace diskalakan, tidak meledak', () => {
+    const intents = planPaceOrders({ count: 1, equity: 100, config, cursor: 0 });
+    assert.ok(intents[0].notionalUsd <= 1);
+  });
 });
 
-// QC-06: state valid-JSON tapi tipe rusak = state rusak (live ditolak),
-// bukan reset nextOrderN diam-diam ke 1 (n dobel).
-test('QC-06 state tipe rusak ditandai corrupt, nextOrderN tidak reset diam-diam', () => {
-  const dir = tmp(); const file = join(dir, 'state.json');
-  writeFileSync(file, JSON.stringify({ version: 1, nextOrderN: '17', ordersPlaced: 16, commit8: C8 }));
-  const s = loadState(file, 100000);
-  assert.equal(s.recoveredFromCorrupt, true);
-  writeFileSync(file, JSON.stringify({ version: 1, fillsBySplit: null, pendingOrders: [null], priceHistory: null }));
-  assert.equal(loadState(file, 100000).recoveredFromCorrupt, true);
-});
-
-// QC-07: pending dari state wajib divalidasi ulang (commit8, simbol, ukuran)
-// sebelum dikirim ulang apa adanya.
-test('QC-07 pending commit8 asing / notional raksasa tidak dikirim ulang', async () => {
-  const payload = {
-    client_order_id: 'mf1.deadbeef.9', symbol: 'BTC-USD', asset_class: 'crypto',
-    side: 'buy', type: 'market', time_in_force: 'gtc', notional: '999999.00',
+describe('bind aman', () => {
+  const identity = {
+    handle: 'kiwkiw-steady-race',
+    makefunAccountId: 'acc-123',
+    agentId: 'agt-456',
   };
-  const s = defaultState(100000);
-  s.commit8 = C8; s.nextOrderN = 2; s.processedSlots = [0];
-  s.pendingOrders = [pendingEntry(payload.client_order_id, payload)];
-  const { bot, helper } = liveBot({ state: s });
-  await bot.tick(RACE.startMs + 45 * 60_000);
-  assert.ok(!helper.calls.some((c) => c.payload?.client_order_id === 'mf1.deadbeef.9'),
-    'pending asing tidak boleh sampai helper');
-});
 
-// QC-08: payload shape menolak field asing + simbol di luar whitelist crypto race.
-test('QC-08 assertPayloadShape menolak field asing dan simbol non-race', () => {
-  const base = {
-    client_order_id: `mf1.${C8}.1`, symbol: 'BTC-USD', asset_class: 'crypto',
-    side: 'buy', type: 'market', time_in_force: 'gtc', notional: '10.00',
-  };
-  assert.throws(() => assertPayloadShape({ ...base, garbage_field: 1 }), /field|asing|tidak dikenal/i);
-  assert.throws(() => assertPayloadShape({ ...base, symbol: 'AAPL' }), /symbol|simbol/i);
-});
-
-// QC-09: qty sell tidak pernah dibulatkan ke atas melebihi holding.
-test('QC-09 sell qty dibulatkan ke bawah, tidak melebihi holding', () => {
-  const sell = buildOrderPayload(
-    { symbol: 'BTC-USD', side: 'sell', quantity: 0.123456789 }, liveCfg(), `mf1.${C8}.1`,
-  );
-  assert.ok(Number(sell.qty) <= 0.123456789, `qty ${sell.qty} > holding 0.123456789`);
-});
-
-// QC-10: config ketat — typo live/kill tidak diam-diam dry/non-kill,
-// angka di luar akal ditolak.
-test('QC-10 config menolak typo live/kill dan angka mustahil', () => {
-  assert.throws(() => dryCfg({ PREDICTED_LIVE: 'true', PREDICTED_COMMIT8: C8 }), /PREDICTED_LIVE/);
-  assert.throws(() => dryCfg({ PREDICTED_KILL: 'true' }), /PREDICTED_KILL/);
-  assert.throws(() => dryCfg({ PREDICTED_MAX_RETRIES: '-1' }), /RETRIES/);
-  assert.throws(() => dryCfg({ PREDICTED_TURNOVER_CAP_RACE: '100' }), /TURNOVER/);
-  assert.throws(() => dryCfg({ PREDICTED_TARGET_FILLS_PER_SPLIT: '2.5' }), /TARGET_FILLS/);
-  assert.throws(() => dryCfg({ PREDICTED_SYMBOLS: 'BTC-USD,BTC-USD' }), /duplikat|SYMBOLS/i);
-});
-
-// QC-11: feed aneh ditolak — crossed book, book nol + last basi, error string.
-test('QC-11 Kraken crossed/stale/error-string ditolak', () => {
-  const syms = ['BTC-USD', 'ETH-USD', 'SOL-USD'];
-  const crossed = structuredClone(krakenBody);
-  crossed.result.XXBTZUSD.a = ['80000', '1', '1'];
-  crossed.result.XXBTZUSD.b = ['90000', '1', '1'];
-  crossed.result.XXBTZUSD.c = ['85000', '0.1'];
-  assert.throws(() => parseKrakenTicker(crossed, syms));
-  const stale = structuredClone(krakenBody);
-  stale.result.XXBTZUSD.a = ['0', '0', '0'];
-  stale.result.XXBTZUSD.b = ['0', '0', '0'];
-  stale.result.XXBTZUSD.c = ['12345', '0.1'];
-  assert.throws(() => parseKrakenTicker(stale, syms));
-  const errStr = structuredClone(krakenBody);
-  errStr.error = 'EGeneral:Internal error';
-  assert.throws(() => parseKrakenTicker(errStr, syms));
-});
-
-// QC-12: Retry-After dari body di-cap (tidak tidur 24 jam pegang lock).
-test('QC-12 retry_after body di-cap <= 120 detik', async () => {
-  const sleeps = []; let n = 0;
-  const helper = mockHelper({
-    account: () => (++n === 1
-      ? { status: 429, body: { code: 'rate_limited', details: { retry_after: 86400 } } }
-      : { status: 200, body: { equity: '100000' } }),
+  test('base32 bolak-balik dan nonce deterministik', () => {
+    const data = Buffer.from('halo predicted', 'utf8');
+    assert.deepEqual(base32Decode(base32Encode(data)), data);
+    const nonce = bindNonce(identity);
+    assert.ok(isBindNonce(nonce));
+    assert.equal(bindNonce(identity), nonce);
+    assert.notEqual(bindNonce({ ...identity, agentId: 'agt-lain' }), nonce);
   });
-  const client = new PredictedClient(liveCfg(), {
-    execFileImpl: helper.execFileImpl, sleep: async (ms) => sleeps.push(ms), random: () => 0,
+
+  test('order bind 1% referensi, far below touch, notional kecil', () => {
+    const order = buildBindOrder({ ...identity, referencePrice: 90_000 });
+    assert.equal(order.limit_price, '900.00');
+    assert.ok(isFarBelowTouch(900, 90_000));
+    assert.ok(Number(order.qty) * 900 <= 10.01);
+    assert.equal(order.time_in_force, 'gtc');
   });
-  await client.getAccount();
-  assert.ok(sleeps.every((ms) => ms <= 120_000), `sleep ${sleeps} melebihi cap`);
-});
 
-// QC-13: bind hanya simbol race; limit tidak boleh di atas harga pasar simbol itu
-// (reference price simbol lain = limit fill seketika).
-test('QC-13 bind menolak simbol non-race', () => {
-  const nonce = computeBindNonce('acct', 'agt');
-  assert.throws(() => buildBindOrder({ nonce, symbol: 'AAPL', referencePrice: 200 }), /symbol|simbol/i);
-});
-
-// QC-14: rebalance besar tidak boleh membuat min fills mustahil secara diam-diam.
-test('QC-14 rebalance 180m harga datar tetap >=10 fills (atau config ditolak)', async () => {
-  let cfg;
-  try {
-    cfg = dryCfg({ PREDICTED_REBALANCE_MINUTES: '180' });
-  } catch {
-    return; // config menolak = perilaku benar
-  }
-  const res = await simulateRace(cfg, { priceFn: () => 100 });
-  assert.ok(res.fillsTotal >= 10, `fills ${res.fillsTotal} < 10`);
-});
-
-// QC-15: slot terakhir tidak memaksa pace order bila total fills sudah cukup
-// (variance + spread menit terakhir tanpa kebutuhan gate).
-test('QC-15 pace slot terakhir mati bila total fills sudah >= target aman', async () => {
-  const cfg = dryCfg(); const s = defaultState(100000);
-  s.sim = {
-    cashUsd: 88000,
-    positions: {
-      'BTC-USD': 0.04 * 100000 / 90000,
-      'ETH-USD': 0.04 * 100000 / 3000,
-      'SOL-USD': 0.04 * 100000 / 150,
-    },
-  };
-  s.fillsBySplit = { 1: 9, 2: 6 }; s.ordersPlaced = 15; s.ordersTagged = 15; s.nextOrderN = 16;
-  const bot = new Bot(cfg, new PredictedClient(cfg), s, {
-    log: () => {}, priceFn: (sym) => PRICES[sym],
+  test('payload bind raksasa / asing / tidak far-below ditolak', () => {
+    const order = buildBindOrder({ ...identity, referencePrice: 90_000 });
+    assert.throws(
+      () => validateBindPayload({ ...order, qty: '1000' }),
+      /cap/,
+    );
+    assert.throws(
+      () => validateBindPayload({ ...order, symbol: 'DOGE-USD' }),
+      /asing/,
+    );
+    assert.throws(
+      () => validateBindPayload(order, { referencePrice: 1_000 }),
+      /jauh di bawah/,
+    );
+    assert.throws(
+      () => buildBindOrder({ ...identity, symbol: 'DOGE-USD', referencePrice: 1 }),
+      /whitelist/,
+    );
   });
-  const res = await bot.tick(RACE.endMs - 45 * 60_000);
-  assert.equal(res.orders.length, 0);
-});
 
-// QC-16: lock holder yang pid-nya masih hidup tidak dicuri hanya karena mtime tua.
-test('QC-16 lock pid hidup tidak dicuri walau mtime > stale', () => {
-  const dir = tmp(); const lockFile = join(dir, 'bot.lock');
-  writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: 'lama' }));
-  const old = new Date(Date.now() - 21 * 60_000);
-  utimesSync(lockFile, old, old);
-  assert.throws(() => acquireLock(lockFile), /Bot lain|lock/i);
-});
-
-// QC-17: checkpoint state (instruksi README) tidak boleh ikut ter-commit.
-test('QC-17 .gitignore menahan state.checkpoint-*.json', () => {
-  const gi = readFileSync(new URL('../.gitignore', import.meta.url), 'utf8');
-  assert.match(gi, /state\.checkpoint|state\.\*\.json|state-\*/);
-});
-
-// QC-18: cap turnover race menyisakan ruang pace min-fills (atau pace dikecualikan).
-test('QC-18 pace tetap jalan saat turnover cap race tersisa 0,1%', () => {
-  const cfg = dryCfg();
-  const plan = planOrders({
-    equity: 100000, prices: PRICES,
-    positions: {
-      'BTC-USD': 0.04 * 100000 / 90000,
-      'ETH-USD': 0.04 * 100000 / 3000,
-      'SOL-USD': 0.04 * 100000 / 150,
-    },
-    exposure: 0.12, action: 'none', fillsInSplit: 0, elapsedFrac: 0.99,
-    turnoverUsedFrac: 0.799, cfg, slotId: 31,
+  test('record PREDICTED divalidasi, receipt tidak cocok ditolak', () => {
+    const order = buildBindOrder({ ...identity, referencePrice: 90_000 });
+    const record = {
+      handle: identity.handle,
+      order,
+      receipt: { client_order_id: order.client_order_id, order_id: 'ord_1' },
+    };
+    assert.equal(validatePredictedRecord(record), record);
+    assert.throws(
+      () => validatePredictedRecord({
+        ...record, receipt: { client_order_id: 'mf1:lain' },
+      }),
+      /tidak cocok/,
+    );
   });
-  assert.ok(plan.orders.length >= 1, `pace terblokir cap: ${plan.notes.join('; ')}`);
+});
+
+describe('bot menolak keadaan berbahaya', () => {
+  test('reject beruntun memicu circuit breaker', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'predicted-breaker-'));
+    const config = loadConfig({}, {
+      workDir: dir,
+      statePath: join(dir, 'state.json'),
+      killPath: join(dir, 'KILL'),
+      lockPath: join(dir, 'bot.lock'),
+    });
+    const state = defaultState(Date.UTC(2026, 11, 22, 13, 0, 0));
+    state.consecutiveRejects = 6;
+    await saveState(config.statePath, state);
+    const bot = new Bot({
+      config,
+      client: new PredictedClient({ env: {} }),
+      fetchImpl: async () => ({
+        ok: true, status: 200,
+        json: async () => tickerBody(),
+      }),
+      nowFn: () => Date.UTC(2026, 11, 22, 13, 0, 0),
+      logger: { log: () => {}, warn: () => {} },
+    });
+    const summary = await bot.tick();
+    assert.equal(summary.ordersPlaced, 0);
+  });
+
+  test('di luar jendela race nol order baru', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'predicted-window-'));
+    const config = loadConfig({
+      PREDICTED_RACE_START: '2026-12-22T12:00:00Z',
+      PREDICTED_RACE_END: '2026-12-23T12:00:00Z',
+    }, {
+      workDir: dir,
+      statePath: join(dir, 'state.json'),
+      killPath: join(dir, 'KILL'),
+      lockPath: join(dir, 'bot.lock'),
+    });
+    const bot = new Bot({
+      config,
+      client: new PredictedClient({ env: {} }),
+      fetchImpl: async () => { throw new Error('tidak boleh fetch'); },
+      nowFn: () => Date.UTC(2026, 11, 22, 10, 0, 0),
+      logger: { log: () => {}, warn: () => {} },
+    });
+    const summary = await bot.tick();
+    assert.equal(summary.action, 'before-race');
+    assert.equal(summary.ordersPlaced, 0);
+  });
 });

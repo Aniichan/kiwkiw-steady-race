@@ -1,92 +1,133 @@
-// Lock file anti dua proses bot bersamaan (cron 15 mnt + loop manual dsb).
-// Acquire eksklusif (wx). Holder yang pid-nya MASIH HIDUP tidak pernah
-// dicuri hanya karena mtime tua (QC-16) — tick sehat terburuk bisa lama
-// (429 backoff ter-cap + helper timeout). Lock pid mati boleh diambil alih
-// seketika (restart VM tidak menunggu stale). Lock tanpa pid terbaca:
-// aturan mtime basi > staleMs seperti semula. Holder menyentuh mtime
-// berkala via touch() selama loop panjang.
+// Lock file eksklusif anti dua proses bot jalan bersamaan.
+//
+// Kenapa ini kritis: dua tick bersamaan bisa mengalokasikan nomor tag
+// yang sama atau mengirim order dobel. Lock dibuat dengan flag 'wx'
+// (gagal kalau file sudah ada) sehingga perebutan lock diputuskan
+// filesystem, bukan race di kode kita.
+//
+// Aturan ambil alih: lock milik pid yang masih hidup tidak pernah
+// dicuri, seberapa tua pun mtime-nya (proses bisa saja sedang menunggu
+// helper lambat). Lock milik pid mati langsung diambil alih. Lock yang
+// isinya tidak bisa dibaca diperlakukan hati-hati: hanya diambil alih
+// kalau umurnya sudah lewat ambang basi.
 
-import {
-  closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync,
-  unlinkSync, utimesSync, writeSync,
-} from 'node:fs';
-import { dirname } from 'node:path';
+import { open, readFile, stat, unlink } from 'node:fs/promises';
 
-export class LockHeldError extends Error {}
+export class LockError extends Error {
+  constructor(message, options = {}) {
+    super(message);
+    this.name = 'LockError';
+    if (options.cause !== undefined) this.cause = options.cause;
+    if (options.holderPid !== undefined) this.holderPid = options.holderPid;
+  }
+}
 
-/** true bila pid ada (EPERM = ada tapi bukan milik kita), false bila mati. */
-export function pidAlive(pid) {
+export function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err.code === 'EPERM';
+    // EPERM berarti proses ada tapi milik user lain: tetap hidup.
+    return err?.code === 'EPERM';
   }
 }
 
-export function acquireLock(lockFile, { staleMs = 20 * 60_000, nowMs = Date.now() } = {}) {
-  mkdirSync(dirname(lockFile), { recursive: true });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const fd = openSync(lockFile, 'wx');
-      writeSync(fd, JSON.stringify({ pid: process.pid, at: new Date(nowMs).toISOString() }));
-      closeSync(fd);
-      let released = false;
-      const mine = () => {
-        try {
-          return JSON.parse(readFileSync(lockFile, 'utf8')).pid === process.pid;
-        } catch { return false; }
-      };
-      return {
-        lockFile,
-        /** Heartbeat: segarkan mtime selama tick/loop panjang. */
-        touch() {
-          if (released || !mine()) return;
-          try {
-            const now = new Date();
-            utimesSync(lockFile, now, now);
-          } catch { /* lock hilang — bukan milik kita lagi */ }
-        },
-        release() {
-          if (released) return;
-          released = true;
-          try {
-            if (mine()) unlinkSync(lockFile);
-          } catch { /* lock sudah hilang/diganti — bukan milik kita lagi */ }
-        },
-      };
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      let ageMs = Infinity;
-      let holder = 'tidak dikenal';
-      let holderPid = null;
-      try {
-        ageMs = nowMs - statSync(lockFile).mtimeMs;
-        holder = readFileSync(lockFile, 'utf8').slice(0, 120);
-        const parsed = JSON.parse(holder);
-        if (Number.isInteger(parsed?.pid)) holderPid = parsed.pid;
-      } catch { /* lock hilang/rusak di tengah cek — nilai dari mtime */ }
+async function readHolder(lockPath) {
+  try {
+    const text = await readFile(lockPath, 'utf8');
+    const parsed = JSON.parse(text);
+    return {
+      pid: Number.isInteger(parsed?.pid) ? parsed.pid : null,
+      acquiredAt: typeof parsed?.acquiredAt === 'string' ? parsed.acquiredAt : null,
+      raw: text,
+    };
+  } catch {
+    return null;
+  }
+}
 
-      if (holderPid !== null && pidAlive(holderPid)) {
-        throw new LockHeldError(
-          `Bot lain sedang jalan (lock ${lockFile}, pid ${holderPid} masih hidup, ` +
-          `umur ${Math.round(ageMs / 1000)}dtk) — tick ini dilewati, lock tidak dicuri.`,
-        );
-      }
-      const holderDead = holderPid !== null && !pidAlive(holderPid);
-      if (!holderDead && ageMs <= staleMs) {
-        throw new LockHeldError(
-          `Bot lain sedang jalan (lock ${lockFile}, umur ${Math.round(ageMs / 1000)}dtk, isi ${holder}) — tick ini dilewati.`,
-        );
-      }
-      // Pid mati / lock basi tanpa pid: proses lama mati tanpa release.
-      try { unlinkSync(lockFile); } catch { /* balapan dengan proses lain */ }
+async function tryCreate(lockPath) {
+  const handle = await open(lockPath, 'wx');
+  try {
+    await handle.writeFile(JSON.stringify({
+      pid: process.pid,
+      acquiredAt: new Date().toISOString(),
+    }));
+  } finally {
+    await handle.close();
+  }
+}
+
+// Ambil lock atau lempar LockError. Mengembalikan fungsi release yang
+// idempotent dan hanya menghapus lock kalau isinya masih milik kita
+// (pid sama), supaya release terlambat tidak menghapus lock penerus.
+export async function acquireLock(lockPath, { staleMs = 30 * 60_000, now = Date.now } = {}) {
+  try {
+    await tryCreate(lockPath);
+    return makeRelease(lockPath);
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+  }
+
+  const holder = await readHolder(lockPath);
+  if (holder?.pid && isPidAlive(holder.pid)) {
+    throw new LockError(
+      `bot lain masih jalan (pid ${holder.pid}, lock ${lockPath}); tick ini dilewati`,
+      { holderPid: holder.pid },
+    );
+  }
+  if (!holder?.pid) {
+    // Isi lock rusak: jangan langsung rebut, bisa jadi proses lain baru
+    // saja membuat file dan belum selesai menulis pid-nya.
+    const info = await stat(lockPath).catch(() => null);
+    const ageMs = info ? now() - info.mtimeMs : Infinity;
+    if (ageMs < staleMs) {
+      throw new LockError(
+        `lock ${lockPath} ada tapi pid tidak terbaca dan umurnya baru ${Math.round(ageMs / 1000)}dtk; `
+        + 'menolak merebut, coba tick berikut',
+      );
     }
   }
-  throw new LockHeldError(`Gagal ambil lock ${lockFile} setelah lock basi dibersihkan`);
+
+  // Pemilik mati / lock basi: hapus lalu coba buat lagi. Kalau proses
+  // lain menyalip di antara unlink dan create, 'wx' yang memutuskan
+  // dan kita kalah dengan bersih.
+  await unlink(lockPath).catch(() => {});
+  try {
+    await tryCreate(lockPath);
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      const winner = await readHolder(lockPath);
+      throw new LockError(
+        `lock ${lockPath} direbut proses lain (pid ${winner?.pid ?? '?'})`,
+        { holderPid: winner?.pid ?? undefined },
+      );
+    }
+    throw err;
+  }
+  return makeRelease(lockPath);
 }
 
-export function lockExists(lockFile) {
-  return existsSync(lockFile);
+function makeRelease(lockPath) {
+  let released = false;
+  return async function releaseLock() {
+    if (released) return;
+    released = true;
+    const holder = await readHolder(lockPath);
+    if (holder?.pid === process.pid) {
+      await unlink(lockPath).catch(() => {});
+    }
+  };
+}
+
+// Jalankan fn di bawah lock; lock selalu dilepas walau fn melempar.
+export async function withLock(lockPath, fn, options) {
+  const release = await acquireLock(lockPath, options);
+  try {
+    return await fn();
+  } finally {
+    await release();
+  }
 }

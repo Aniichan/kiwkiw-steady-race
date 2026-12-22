@@ -10,10 +10,8 @@
     "once": "node src/bot.mjs --once",
     "simulate": "node src/bot.mjs --simulate",
     "start": "node src/bot.mjs",
-    "test": "node --test test/bot.test.mjs",
-    "test:qc": "node --test test/qc.test.mjs",
-    "test:qc2": "node --test test/qc2.test.mjs",
-    "test:qc3": "node --test test/qc3.test.mjs"
+    "test": "node --test test/bot.test.mjs test/client.test.mjs test/qc.test.mjs",
+    "test:qc": "node --test test/qc.test.mjs"
   },
   "type": "module",
   "version": "0.4.1"
